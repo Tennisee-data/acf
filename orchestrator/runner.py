@@ -2,6 +2,9 @@
 
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -48,7 +51,7 @@ from extensions import ExtensionLoader
 from extensions.loader import LoadedExtension
 from extensions.manifest import HookPoint
 from routing import ModelRouter, ModelTier
-from schemas.pipeline_state import PipelineState, RunStatus, Stage, StageStatus
+from schemas.pipeline_state import PipelineState, RunStatus, Stage, StageResult, StageStatus
 from tools.validator import CodeValidator
 
 from .checkpoints import ApprovalResponse, ApprovalResult, CheckpointManager
@@ -56,6 +59,21 @@ from .state_machine import StateMachine
 
 # Type alias for stage handlers
 StageHandler = Callable[["PipelineRunner", PipelineState], tuple[bool, str | None]]
+
+
+@dataclass(frozen=True)
+class ParallelGroup:
+    """A group of pipeline stages that can execute concurrently.
+
+    Attributes:
+        stages: Stages to run in parallel (order doesn't matter).
+        anchor: The "last" stage in the happy-path order. After the group
+                completes, current_stage is set to this so the state machine
+                can compute the correct next transition.
+    """
+
+    stages: tuple[Stage, ...]
+    anchor: Stage
 
 
 class PipelineRunner:
@@ -66,7 +84,35 @@ class PipelineRunner:
     - Human approval checkpoints
     - State persistence for resume
     - Retry on failure
+    - Parallel execution of independent stages
     """
+
+    # Stages that can run concurrently within each group.
+    # After all stages in a group complete, the state machine resumes
+    # from the anchor stage (last in happy-path order).
+    _PARALLEL_GROUPS: list[ParallelGroup] = [
+        # After TESTING/COVERAGE: security & validation stages
+        ParallelGroup(
+            stages=(Stage.SECRETS_SCAN, Stage.DEPENDENCY_AUDIT, Stage.DOCKER_BUILD),
+            anchor=Stage.DOCKER_BUILD,
+        ),
+        # After ROLLBACK_STRATEGY: quality stages
+        ParallelGroup(
+            stages=(Stage.OBSERVABILITY, Stage.CONFIG),
+            anchor=Stage.CONFIG,
+        ),
+        # After CONFIG: documentation stages
+        ParallelGroup(
+            stages=(Stage.DOCS, Stage.CODE_REVIEW),
+            anchor=Stage.CODE_REVIEW,
+        ),
+    ]
+
+    # Quick lookup: stage → the group it belongs to
+    _STAGE_TO_GROUP: dict[Stage, ParallelGroup] = {}
+    for _group in _PARALLEL_GROUPS:
+        for _stage in _group.stages:
+            _STAGE_TO_GROUP[_stage] = _group
 
     def __init__(
         self,
@@ -158,6 +204,7 @@ class PipelineRunner:
         self._policy_enabled = False  # Set via run() parameter
         self._policy_rules_path: str | None = None  # Custom rules file
         self._pr_package_enabled = False  # Set via run() parameter
+        self._parallel_enabled = True  # Set via run() parameter
 
         # Current run ID for WebSocket updates
         self._current_run_id: str | None = None
@@ -959,6 +1006,7 @@ class PipelineRunner:
         policy: bool = False,
         policy_rules: str | None = None,
         pr_package: bool = False,
+        parallel: bool = True,
     ) -> PipelineState:
         """Execute the pipeline.
 
@@ -983,6 +1031,7 @@ class PipelineRunner:
             policy: If True, enforce policy rules before verification
             policy_rules: Path to custom policy_rules.yaml file
             pr_package: If True, build rich PR package with spec-tied changes
+            parallel: If True, run independent stages concurrently (default True)
 
         Returns:
             Final pipeline state
@@ -1002,6 +1051,7 @@ class PipelineRunner:
         self._policy_enabled = policy
         self._policy_rules_path = policy_rules
         self._pr_package_enabled = pr_package
+        self._parallel_enabled = parallel
 
         # Check LLM backend availability before proceeding
         if self.llm is None:
@@ -1135,15 +1185,48 @@ class PipelineRunner:
                     else:
                         state_machine.complete_stage()
 
-                    # Determine next stage
+                    # Determine next stage (with parallel group detection)
                     next_stages = state_machine.get_valid_next_stages()
                     print(f"[DEBUG] Next stages available: {[s.value for s in next_stages] if next_stages else 'NONE'}", flush=True)
-                    if next_stages:
-                        next_stage = self._select_next_stage(state, next_stages)
-                        print(f"[DEBUG] Transitioning to: {next_stage.value}", flush=True)
-                        state_machine.transition(next_stage)
-                    else:
+
+                    if not next_stages:
                         print(f"[DEBUG] No next stages - pipeline ending", flush=True)
+                    else:
+                        next_stage = self._select_next_stage(state, next_stages)
+
+                        # Walk forward through chained parallel groups
+                        # e.g. group1 → sequential → group2 → group3
+                        while True:
+                            pgroup = self._find_parallel_group(next_stage)
+                            if pgroup is None:
+                                break
+
+                            print(f"[DEBUG] Parallel group detected: {[s.value for s in pgroup.stages]}", flush=True)
+                            pg_ok, pg_err = self._run_parallel_stages(
+                                state, state_machine, pgroup,
+                            )
+                            if not pg_ok:
+                                state_machine.fail_stage(pg_err or "Parallel group failed")
+                                break
+
+                            # After the group, current_stage == anchor.
+                            # Check what comes next from the anchor.
+                            next_stages = state_machine.get_valid_next_stages()
+                            if not next_stages:
+                                break
+                            next_stage = self._select_next_stage(state, next_stages)
+
+                        # If we broke out of the while due to failure, the
+                        # stage is already marked failed; the outer loop
+                        # will pick up is_failed() and exit.
+                        if state_machine.is_failed():
+                            break
+
+                        if next_stages:
+                            print(f"[DEBUG] Transitioning to: {next_stage.value}", flush=True)
+                            state_machine.transition(next_stage)
+                        else:
+                            print(f"[DEBUG] No next stages after parallel group - pipeline ending", flush=True)
                 else:
                     # Check if just deferred (not a failure)
                     if state.status == RunStatus.PAUSED:
@@ -1290,6 +1373,142 @@ rules:
         # Default: first option (happy path)
         # Could be enhanced with conditional logic
         return options[0]
+
+    def _find_parallel_group(self, stage: Stage) -> ParallelGroup | None:
+        """Return the parallel group that ``stage`` belongs to, or None."""
+        if not self._parallel_enabled:
+            return None
+        return self._STAGE_TO_GROUP.get(stage)
+
+    def _run_parallel_stages(
+        self,
+        state: PipelineState,
+        state_machine: StateMachine,
+        group: ParallelGroup,
+    ) -> tuple[bool, str | None]:
+        """Execute all stages in *group* concurrently using a thread pool.
+
+        Each stage handler is invoked in its own thread.  Console output and
+        state mutations are serialized via locks.  After all stages finish the
+        pipeline state is persisted once.
+
+        Args:
+            state: Current pipeline state (shared, mutated under lock).
+            state_machine: State machine (used only for save_state).
+            group: The parallel group to execute.
+
+        Returns:
+            (success, error) — if any stage returns a hard failure the group
+            is considered failed.
+        """
+        io_lock = threading.Lock()  # guards console & ws_callback
+        state_lock = threading.Lock()  # guards state mutations
+
+        stages = list(group.stages)
+        stage_count = len(stages)
+
+        self.console.print(
+            f"\n[bold cyan]>>> Running {stage_count} stages in parallel: "
+            f"{', '.join(s.value for s in stages)}[/bold cyan]"
+        )
+
+        # ---- worker executed per stage ----------------------------------
+        def _run_one(stage: Stage) -> tuple[Stage, bool, str | None]:
+            # Check cancellation
+            if self.cancellation_check and self.cancellation_check():
+                return stage, False, "Cancelled by user"
+
+            # Mark stage as running
+            with state_lock:
+                state.stages[stage.value] = StageResult(
+                    stage=stage,
+                    status=StageStatus.RUNNING,
+                    started_at=datetime.now(),
+                )
+
+            with io_lock:
+                self._print_stage_start(stage)
+                self._send_ws_update("stage", stage=stage.value, status="running")
+
+            handler = self._handlers.get(stage)
+            if handler is None:
+                return stage, False, f"No handler for stage: {stage}"
+
+            # Before-stage plugins / extensions
+            stage_name = stage.value.lower()
+            p_ok, p_err = self._run_plugins_for_stage(stage_name, state, before=True)
+            if not p_ok:
+                return stage, False, p_err or "Before-stage plugin failed"
+            e_ok, e_err = self._run_extensions_for_stage(stage_name, state, before=True)
+            if not e_ok:
+                return stage, False, e_err or "Before-stage extension failed"
+
+            # Run the actual handler
+            try:
+                success, error = handler(state)
+            except Exception as exc:
+                logger.exception("Handler exception in parallel stage %s", stage.value)
+                success, error = False, str(exc)
+
+            # After-stage plugins / extensions
+            if success:
+                p_ok, p_err = self._run_plugins_for_stage(stage_name, state, before=False)
+                if not p_ok:
+                    success, error = False, p_err or "After-stage plugin failed"
+                else:
+                    e_ok, e_err = self._run_extensions_for_stage(stage_name, state, before=False)
+                    if not e_ok:
+                        success, error = False, e_err or "After-stage extension failed"
+
+            # Record result
+            with state_lock:
+                if success:
+                    state.mark_stage_completed(stage)
+                else:
+                    state.mark_stage_failed(stage, error or "Stage failed")
+
+            with io_lock:
+                ws_status = "completed" if success else "failed"
+                ws_extra: dict[str, Any] = {}
+                if not success:
+                    ws_extra["error"] = error
+                self._send_ws_update("stage", stage=stage.value, status=ws_status, **ws_extra)
+
+            return stage, success, error
+        # ---- end worker -------------------------------------------------
+
+        results: dict[Stage, tuple[bool, str | None]] = {}
+
+        with ThreadPoolExecutor(max_workers=stage_count) as executor:
+            futures = {executor.submit(_run_one, s): s for s in stages}
+            for future in as_completed(futures):
+                stage_key = futures[future]
+                try:
+                    stg, ok, err = future.result()
+                    results[stg] = (ok, err)
+                except Exception as exc:
+                    logger.exception("Unhandled error in parallel stage %s", stage_key.value)
+                    results[stage_key] = (False, str(exc))
+
+        # Set current_stage to anchor so the state machine can compute the
+        # next transition correctly.
+        with state_lock:
+            state.current_stage = group.anchor
+
+        state_machine.save_state()
+
+        # Summarise
+        failed = [(s, err) for s, (ok, err) in results.items() if not ok]
+        if failed:
+            names = ", ".join(f"{s.value}: {err}" for s, err in failed)
+            self.console.print(f"[red]Parallel group failed — {names}[/red]")
+            return False, f"Parallel stages failed: {names}"
+
+        self.console.print(
+            f"[bold cyan]>>> Parallel group completed "
+            f"({stage_count} stages)[/bold cyan]"
+        )
+        return True, None
 
     def _print_stage_start(self, stage: Stage) -> None:
         """Print stage start indicator."""

@@ -144,6 +144,11 @@ def generate(
         "--pr-package",
         help="Build rich PR package",
     ),
+    parallel: bool = typer.Option(
+        True,
+        "--parallel/--no-parallel",
+        help="Run independent stages in parallel (default: on)",
+    ),
     resume: Optional[str] = typer.Option(
         None,
         "--resume",
@@ -215,6 +220,7 @@ def generate(
                 policy=policy,
                 policy_rules=policy_rules,
                 pr_package=pr_package,
+                parallel=parallel,
             )
 
             # Update display based on state

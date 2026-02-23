@@ -150,6 +150,11 @@ def run(
         "--pr-package",
         help="Build rich PR package with spec-tied changes, report links, changelog",
     ),
+    parallel: bool = typer.Option(
+        True,
+        "--parallel/--no-parallel",
+        help="Run independent stages in parallel (default: on)",
+    ),
     jira: Optional[str] = typer.Option(
         None,
         "--jira",
@@ -243,6 +248,7 @@ def run(
             policy=policy,
             policy_rules=policy_rules,
             pr_package=pr_package,
+            parallel=parallel,
         )
 
         # Show final status
