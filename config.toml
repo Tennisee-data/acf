@@ -46,6 +46,17 @@ model_premium = "qwen2.5-coder:32b"
 # Domains that always use the premium model
 premium_domains = ["payments", "security", "auth", "database"]
 
+# --- Premium cloud backend (optional) ---------------------------------------
+# Route ONLY the premium tier (and the premium_domains above) to a frontier
+# cloud model, while cheap/medium tasks stay local. Example: GLM-5.2 via Z.ai
+# (https://z.ai), an open-weights model in the Claude Opus / GPT-5.5 class.
+#   1. Get an API key and export it:   export ZAI_API_KEY=sk-...
+#   2. Uncomment the two lines below:
+# premium_backend = "zai"          # OpenAI-compatible GLM endpoint (also "glm")
+# model_premium   = "glm-5.2"      # premium model id served by Z.ai
+# premium_base_url = ""            # optional; default https://api.z.ai/api/paas/v4/
+# If premium_backend is empty, all tiers use the [llm] backend above (default).
+
 [plugins]
 enabled = true
 

@@ -177,6 +177,13 @@ class RoutingConfig:
         default_factory=lambda: ["payments", "security", "auth", "infra", "database"]
     )
 
+    # Premium-tier backend override (for routing the premium tier to a cloud
+    # model while cheap/medium stay local). Empty = use the global [llm]
+    # backend for every tier. Example: set premium_backend = "zai" and
+    # model_premium = "glm-5.2" to route premium tasks to GLM-5.2 via Z.ai.
+    premium_backend: str = ""  # "", "zai", "openai", "anthropic", ...
+    premium_base_url: str = ""  # Optional endpoint override for the premium backend
+
 
 @dataclass
 class PluginsConfig:

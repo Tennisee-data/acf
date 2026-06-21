@@ -24,6 +24,7 @@ __all__ = [
     "OpenAIBackend",
     "AnthropicBackend",
     "LMStudioBackend",
+    "ZaiBackend",
     "get_backend",
     "detect_backend",
 ]
@@ -31,6 +32,11 @@ __all__ = [
 
 # LM Studio default configuration
 LM_STUDIO_DEFAULT_URL = "http://localhost:1234/v1"
+
+# Z.ai (GLM) default OpenAI-compatible endpoint.
+# Z.ai serves GLM models (e.g. GLM-5.2) over an OpenAI-compatible API, so the
+# OpenAI backend works against it once the base URL is repointed.
+ZAI_DEFAULT_URL = "https://api.z.ai/api/paas/v4/"
 
 
 def _get_openai_backend():
@@ -98,6 +104,51 @@ def LMStudioBackend(model: str = "local-model", base_url: str | None = None, **k
     )
 
 
+def ZaiBackend(
+    model: str = "glm-5.2",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    **kwargs,
+):
+    """Get a Z.ai (GLM) backend via the OpenAI-compatible API.
+
+    Z.ai serves GLM models (e.g. GLM-5.2) over an OpenAI-compatible endpoint,
+    so this reuses the OpenAI backend with Z.ai's base URL and Bearer auth.
+    Intended as a premium cloud tier (see routing.premium_backend) rather than
+    a default backend, so it is NOT part of auto-detection.
+
+    Args:
+        model: GLM model id (default: "glm-5.2")
+        base_url: Override endpoint (default: https://api.z.ai/api/paas/v4/)
+        api_key: API key (defaults to ZAI_API_KEY or GLM_API_KEY env var)
+        **kwargs: Additional backend configuration (e.g. timeout)
+
+    Returns:
+        OpenAI backend configured for Z.ai.
+
+    Raises:
+        ValueError: If no API key is available.
+    """
+    resolved_key = (
+        api_key
+        or os.environ.get("ZAI_API_KEY")
+        or os.environ.get("GLM_API_KEY")
+    )
+    if not resolved_key:
+        raise ValueError(
+            "Z.ai API key not found. Set ZAI_API_KEY (or GLM_API_KEY) "
+            "environment variable to use the GLM premium backend."
+        )
+
+    cls = _get_openai_backend()
+    return cls(
+        model=model,
+        base_url=base_url or ZAI_DEFAULT_URL,
+        api_key=resolved_key,
+        **kwargs,
+    )
+
+
 def detect_backend() -> str:
     """Auto-detect the best available backend based on API keys.
 
@@ -131,7 +182,8 @@ def get_backend(kind: str, **kwargs) -> LLMBackend:
     """Factory function to get an LLM backend instance.
 
     Args:
-        kind: Backend type ("auto", "ollama", "openai", "anthropic", "lmstudio")
+        kind: Backend type ("auto", "ollama", "openai", "anthropic",
+              "lmstudio", "zai"/"glm")
               "auto" will detect based on available API keys/services
         **kwargs: Backend-specific configuration
 
@@ -158,6 +210,8 @@ def get_backend(kind: str, **kwargs) -> LLMBackend:
         return cls(**kwargs)
     elif kind == "lmstudio":
         return LMStudioBackend(**kwargs)
+    elif kind in ("zai", "glm"):
+        return ZaiBackend(**kwargs)
     else:
-        available = "auto, ollama, openai, anthropic, lmstudio"
+        available = "auto, ollama, openai, anthropic, lmstudio, zai"
         raise ValueError(f"Unknown LLM backend: {kind}. Available: {available}")

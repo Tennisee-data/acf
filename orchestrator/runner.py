@@ -286,34 +286,51 @@ class PipelineRunner:
         """Initialize multi-model routing with model pool."""
         self.router = ModelRouter(self.config.routing)
 
-        # Build model pool - cache backends by model name to avoid duplicates
-        model_cache: dict[str, LLMBackend] = {}
+        # Build model pool - cache backends by (backend, model) to avoid
+        # duplicates. The key includes the backend kind because the premium
+        # tier may live on a different (e.g. cloud) backend than cheap/medium.
+        model_cache: dict[tuple[str, str], LLMBackend] = {}
+
+        premium_backend = self.config.routing.premium_backend
+        premium_base_url = self.config.routing.premium_base_url
 
         for tier in ModelTier:
             model_name = self.router.get_model(tier)
 
-            # Reuse cached backend if same model
-            if model_name in model_cache:
-                self.model_pool[tier] = model_cache[model_name]
+            # Premium tier may use a different backend (e.g. GLM-5.2 via Z.ai
+            # cloud) while the cheap/medium tiers stay on the local backend.
+            if tier == ModelTier.PREMIUM and premium_backend:
+                kind = premium_backend
+                base_url = premium_base_url or None
+            else:
+                kind = self.config.llm.backend
+                base_url = self.config.llm.base_url
+
+            cache_key = (kind, model_name)
+
+            # Reuse cached backend if same (backend, model)
+            if cache_key in model_cache:
+                self.model_pool[tier] = model_cache[cache_key]
                 continue
 
             try:
                 backend = get_backend(
-                    self.config.llm.backend,
+                    kind,
                     model=model_name,
-                    base_url=self.config.llm.base_url,
+                    base_url=base_url,
                     timeout=self.config.llm.timeout,
                 )
                 self.model_pool[tier] = backend
-                model_cache[model_name] = backend
+                model_cache[cache_key] = backend
             except Exception as e:
                 self.console.print(
-                    f"[yellow]Warning: Could not initialize {tier.value} model ({model_name}): {e}[/yellow]"
+                    f"[yellow]Warning: Could not initialize {tier.value} model "
+                    f"({model_name} via {kind}): {e}[/yellow]"
                 )
                 # Fallback to general model
                 if self.llm is not None:
                     self.model_pool[tier] = self.llm
-                    model_cache[model_name] = self.llm
+                    model_cache[cache_key] = self.llm
 
         if self.model_pool:
             models = [f"{t.value}={self.router.get_model(t)}" for t in ModelTier]
